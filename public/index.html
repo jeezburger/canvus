@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Collaborative Coloring</title>
+<style>
+  body { display:flex; flex-direction:column; align-items:center; font-family:sans-serif; }
+  #canvasContainer { position: relative; width:400px; height:400px; }
+  canvas, svg { border: 2px solid #000; position:absolute; top:0; left:0; width:100%; height:100%; }
+  .palette, .tools { margin-top: 10px; }
+  .color-btn, .sheet-btn, #undoBtn { width: 30px; height: 30px; margin: 0 5px; border:none; cursor:pointer; }
+  .tool-label { margin-left: 10px; }
+  .cursor-label { position:absolute; background:white; padding:2px 5px; font-size:12px; border-radius:3px; pointer-events:none; }
+</style>
+</head>
+<body>
+
+<h2>Canvus</h2>
+
+<div>
+  <button class="sheet-btn" data-sheet="sheet1">Sheet 1</button>
+  <button class="sheet-btn" data-sheet="sheet2">Sheet 2</button>
+</div>
+
+<div class="palette">
+  <button class="color-btn" style="background:red;" data-color="red"></button>
+  <button class="color-btn" style="background:yellow;" data-color="yellow"></button>
+  <button class="color-btn" style="background:blue;" data-color="blue"></button>
+  <button class="color-btn" style="background:green;" data-color="green"></button>
+</div>
+
+<div class="tools">
+  <label class="tool-label">Brush size:</label>
+  <input type="range" id="brushSize" min="2" max="50" value="10">
+  <label class="tool-label">Tool:</label>
+  <select id="toolSelect">
+    <option value="brush">Brush</option>
+    <option value="fill">Fill</option>
+  </select>
+  <button id="undoBtn">Undo</button>
+</div>
+
+<div id="canvasContainer">
+  <svg id="colorSVG"></svg>
+  <canvas id="brushCanvas"></canvas>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+(() => {
+  const socket = io();
+  const svgContainer = document.getElementById("colorSVG");
+  const canvas = document.getElementById("brushCanvas");
+  const ctx = canvas.getContext("2d");
+  const container = document.getElementById("canvasContainer");
+
+  canvas.width = canvas.offsetWidth;
+  canvas.height = canvas.offsetHeight;
+
+  let currentColor = "red";
+  let brushSize = 10;
+  let currentTool = "brush";
+  let drawing = false;
+  let currentStroke = null;
+  let undoStack = [];
+
+  const userName = prompt("Enter your name") || "Anonymous";
+
+  const remoteCursors = {}; // { socketId: {x, y, color, name, element} }
+
+  const brushInput = document.getElementById("brushSize");
+  brushInput.addEventListener("input", e => brushSize = e.target.value);
+
+  const toolSelect = document.getElementById("toolSelect");
+  toolSelect.addEventListener("change", e => currentTool = e.target.value);
+
+  document.querySelectorAll(".color-btn").forEach(btn => {
+    btn.addEventListener("click", () => currentColor = btn.dataset.color);
+  });
+
+  const undoBtn = document.getElementById("undoBtn");
+  undoBtn.addEventListener("click", () => {
+    if(undoStack.length === 0) return;
+    undoStack.pop();
+    redraw();
+    socket.emit("undo");
+  });
+
+  // Sheets
+  const sheets = {
+    sheet1: [
+      { d: "M10 10 H 150 V 150 H 10 Z", id: "1" },
+      { d: "M160 10 H 300 V 150 H 160 Z", id: "2" },
+      { d: "M10 160 H 150 V 300 H 10 Z", id: "3" },
+      { d: "M160 160 H 300 V 300 H 160 Z", id: "4" }
+    ],
+    sheet2: [
+      { d: "M50 50 H 200 V 200 H 50 Z", id: "1" },
+      { d: "M210 50 H 350 V 200 H 210 Z", id: "2" },
+      { d: "M50 210 H 200 V 350 H 50 Z", id: "3" },
+      { d: "M210 210 H 350 V 350 H 210 Z", id: "4" }
+    ]
+  };
+
+  let currentSheet = "sheet1";
+
+  function loadSheet(sheetName){
+    svgContainer.innerHTML = "";
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    undoStack = [];
+    Object.keys(remoteCursors).forEach(k=>{
+      const el = remoteCursors[k].element;
+      if(el) container.removeChild(el);
+      delete remoteCursors[k];
+    });
+    sheets[sheetName].forEach(region=>{
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", region.d);
+      path.setAttribute("stroke", "black");
+      path.setAttribute("fill", "white");
+      path.setAttribute("data-id", region.id);
+      svgContainer.appendChild(path);
+    });
+  }
+
+  loadSheet(currentSheet);
+
+  document.querySelectorAll(".sheet-btn").forEach(btn=>{
+    btn.addEventListener("click", ()=>{
+      currentSheet = btn.dataset.sheet;
+      loadSheet(currentSheet);
+      socket.emit("sheetChange", currentSheet);
+    });
+  });
+
+  socket.on("sheetChange", sheet=>{
+    currentSheet = sheet;
+    loadSheet(sheet);
+  });
+
+  // Brush
+  canvas.addEventListener("mousedown", e=>{
+    if(currentTool!=="brush") return;
+    drawing = true;
+    currentStroke = { type:"brush", color: currentColor, size: brushSize, points: [] };
+    addPoint(e);
+  });
+
+  canvas.addEventListener("mouseup", endStroke);
+  canvas.addEventListener("mouseleave", endStroke);
+
+  function endStroke(){
+    if(drawing && currentStroke){
+      undoStack.push(currentStroke);
+      socket.emit("stroke", currentStroke);
+      currentStroke = null;
+    }
+    drawing = false;
+  }
+
+  canvas.addEventListener("mousemove", addPoint);
+
+  function addPoint(e){
+    const rect = canvas.getBoundingClientRect();
+    const x = ((e.clientX - rect.left)/rect.width)*canvas.width;
+    const y = ((e.clientY - rect.top)/rect.height)*canvas.height;
+
+    // Emit cursor position
+    socket.emit("cursorMove", {x,y,color:currentColor,name:userName});
+
+    if(!drawing || currentTool!=="brush") return;
+    currentStroke.points.push({x,y});
+    drawLastSegment(currentStroke);
+  }
+
+  function drawLastSegment(stroke){
+    const pts = stroke.points;
+    if(pts.length<2){
+      ctx.beginPath();
+      ctx.arc(pts[0].x, pts[0].y, stroke.size,0,Math.PI*2);
+      ctx.fillStyle = stroke.color;
+      ctx.fill();
+      return;
+    }
+    const p1 = pts[pts.length-2];
+    const p2 = pts[pts.length-1];
+    ctx.strokeStyle = stroke.color;
+    ctx.lineWidth = stroke.size*2;
+    ctx.lineCap="round";
+    ctx.lineJoin="round";
+    ctx.beginPath();
+    ctx.moveTo(p1.x,p1.y);
+    ctx.lineTo(p2.x,p2.y);
+    ctx.stroke();
+  }
+
+  socket.on("stroke", stroke=>{
+    drawStroke(stroke);
+    undoStack.push(stroke);
+  });
+
+  function drawStroke(stroke){
+    if(stroke.points.length===0) return;
+    ctx.strokeStyle = stroke.color;
+    ctx.lineWidth = stroke.size*2;
+    ctx.lineCap="round";
+    ctx.lineJoin="round";
+    ctx.beginPath();
+    ctx.moveTo(stroke.points[0].x, stroke.points[0].y);
+    for(let i=1;i<stroke.points.length;i++){
+      ctx.lineTo(stroke.points[i].x, stroke.points[i].y);
+    }
+    ctx.stroke();
+  }
+
+  // Fill tool
+  svgContainer.addEventListener("click", e=>{
+    if(currentTool!=="fill") return;
+    if(e.target.tagName==="path"){
+      e.target.setAttribute("fill", currentColor);
+      const regionId = e.target.dataset.id;
+      undoStack.push({ type:"fill", regionId, color: currentColor });
+      socket.emit("fill", { regionId, color: currentColor });
+    }
+  });
+
+  socket.on("fill", ({regionId,color})=>{
+    const path = svgContainer.querySelector(`path[data-id='${regionId}']`);
+    if(path) path.setAttribute("fill", color);
+    undoStack.push({ type:"fill", regionId, color });
+  });
+
+  // Cursor indicators
+  socket.on("cursorMove", ({socketId,x,y,color,name})=>{
+    if(!remoteCursors[socketId]){
+      const label = document.createElement("div");
+      label.className="cursor-label";
+      container.appendChild(label);
+      remoteCursors[socketId] = { element:label };
+    }
+    const cur = remoteCursors[socketId];
+    cur.x = x; cur.y = y; cur.color=color; cur.name=name;
+    cur.element.style.left=(x - 5)+"px";
+    cur.element.style.top=(y - 20)+"px";
+    cur.element.style.color=color;
+    cur.element.innerText=name;
+  });
+
+  socket.on("userDisconnected", socketId=>{
+    if(remoteCursors[socketId]){
+      container.removeChild(remoteCursors[socketId].element);
+      delete remoteCursors[socketId];
+    }
+  });
+
+  // Undo
+  socket.on("undo", ()=>{
+    if(undoStack.length>0){
+      undoStack.pop();
+      redraw();
+    }
+  });
+
+  function redraw(){
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    svgContainer.querySelectorAll("path").forEach(p=>p.setAttribute("fill","white"));
+    undoStack.forEach(action=>{
+      if(action.type==="brush") drawStroke(action);
+      else if(action.type==="fill"){
+        const path = svgContainer.querySelector(`path[data-id='${action.regionId}']`);
+        if(path) path.setAttribute("fill", action.color);
+      }
+    });
+    Object.values(remoteCursors).forEach(c=>{
+      c.element.style.left=(c.x - 5)+"px";
+      c.element.style.top=(c.y - 20)+"px";
+    });
+  }
+
+})();
+</script>
+
+</body>
+</html>
